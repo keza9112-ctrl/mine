@@ -336,17 +336,17 @@ def forgot_password():
                 session.pop("pw_reset_at", None)
                 flash("Your reset session expired. Request a new code.", "error")
             else:
-                good, msg, _ = sv.verify_otp(conn, uid, "password_reset", request.form.get("code"))
-                if not good:
-                    flash(msg, "error")
+                new = request.form.get("new_password", "")
+                confirm = request.form.get("confirm_password", "")
+                err = sv.validate_new_password(new, user["full_name"], None)
+                if err:
+                    flash(err, "error")
+                elif new != confirm:
+                    flash("The new passwords do not match.", "error")
                 else:
-                    new = request.form.get("new_password", "")
-                    confirm = request.form.get("confirm_password", "")
-                    err = sv.validate_new_password(new, user["full_name"], None)
-                    if err:
-                        flash(err, "error")
-                    elif new != confirm:
-                        flash("The new passwords do not match.", "error")
+                    good, msg, _ = sv.verify_otp(conn, uid, "password_reset", request.form.get("code"))
+                    if not good:
+                        flash(msg, "error")
                     else:
                         conn.execute("UPDATE users SET password_hash=?, must_change_password=0, failed_attempts=0, locked_until=NULL WHERE id=?",
                                      (generate_password_hash(new), uid))
