@@ -165,33 +165,40 @@ def verify_otp(conn, user_id, purpose, code):
 
 
 # ---------------------------------------------------------------- delivery (email / SMS)
+def is_production():
+    return os.environ.get("EDUWALLET_ENV", "development").strip().lower() == "production"
+
+
 def dev_show_otp():
-    return os.environ.get("EDUWALLET_DEV_SHOW_OTP", "1") == "1"
+    return not is_production() and os.environ.get("EDUWALLET_DEV_SHOW_OTP", "0") == "1"
 
 
 def deliver(channel, destination, subject, text):
-    """Email goes through SMTP when EDUWALLET_SMTP_HOST is set; otherwise (development) it is logged.
-    SMS needs a provider; plug it into _send_sms_via_provider(). Until then it is logged."""
+    """Deliver through configured providers; console delivery is development-only."""
     try:
         if channel == "email" and os.environ.get("EDUWALLET_SMTP_HOST"):
             msg = EmailMessage()
             msg["Subject"], msg["To"] = subject, destination
             msg["From"] = os.environ.get("EDUWALLET_SMTP_FROM", "EduWallet <no-reply@eduwallet.local>")
             msg.set_content(text)
-            with smtplib.SMTP(os.environ["EDUWALLET_SMTP_HOST"], int(os.environ.get("EDUWALLET_SMTP_PORT", "587"))) as s:
+            with smtplib.SMTP(os.environ["EDUWALLET_SMTP_HOST"],
+                              int(os.environ.get("EDUWALLET_SMTP_PORT", "587")),
+                              timeout=int(os.environ.get("EDUWALLET_SMTP_TIMEOUT", "15"))) as s:
                 s.starttls()
                 if os.environ.get("EDUWALLET_SMTP_USER"):
                     s.login(os.environ["EDUWALLET_SMTP_USER"], os.environ.get("EDUWALLET_SMTP_PASSWORD", ""))
                 s.send_message(msg)
             return True
-        if channel == "sms" and os.environ.get("EDUWALLET_SMS_PROVIDER", "console") != "console":
+        if channel == "sms" and os.environ.get("EDUWALLET_SMS_PROVIDER", "console").strip().lower() not in ("", "console"):
             return _send_sms_via_provider(destination, text)
+        if is_production():
+            log.error("OTP delivery is not configured for channel %s", channel)
+            return False
+        log.warning("[DEV %s -> %s] %s | %s", channel.upper(), destination, subject, text)
+        return True
     except Exception:
         log.exception("Delivery failed (%s)", channel)
         return False
-    log.warning("[DEV %s -> %s] %s | %s", channel.upper(), destination, subject, text)
-    return True
-
 
 def _send_sms_via_provider(destination, text):
     """Send SMS through Africa's Talking. Sandbox messages appear in its simulator."""
@@ -204,10 +211,14 @@ def _send_sms_via_provider(destination, text):
     environment = os.environ.get("EDUWALLET_AT_ENV", "sandbox").strip().lower()
     if not api_key:
         raise RuntimeError("EDUWALLET_AT_API_KEY is missing. Add it to your local .env file.")
-    if environment != "sandbox":
-        raise RuntimeError("This local test package is configured for Africa's Talking sandbox only.")
-    if username != "sandbox":
+    if environment not in ("sandbox", "production"):
+        raise RuntimeError("EDUWALLET_AT_ENV must be 'sandbox' or 'production'.")
+    if environment == "sandbox" and username != "sandbox":
         raise RuntimeError("Africa's Talking sandbox username must be 'sandbox'.")
+    if environment == "production" and (not username or username.lower() == "sandbox"):
+        raise RuntimeError("Set EDUWALLET_AT_USERNAME to your approved live application username.")
+    if is_production() and environment != "production":
+        raise RuntimeError("Production EduWallet requires Africa's Talking production credentials.")
 
     # EduWallet stores Rwanda numbers in local format (07XXXXXXXX); AT expects E.164.
     digits = re.sub(r"\D", "", str(destination or ""))
@@ -225,7 +236,7 @@ def _send_sms_via_provider(destination, text):
         africastalking.initialize(username, api_key)
         sms = africastalking.SMS
         response = sms.send(text, [recipient])
-        log.info("Africa's Talking sandbox SMS response for %s: %s", recipient, response)
+        log.info("Africa's Talking SMS request submitted (environment=%s)", environment)
         return True
     except Exception as exc:
         log.exception("Africa's Talking SMS request failed")
@@ -240,6 +251,8 @@ def send_otp(conn, user, purpose, channel, destination):
     sent = deliver(channel, destination, "Your EduWallet verification code",
                    f"Your EduWallet code is {code}. It expires in {OTP_TTL_MIN} minutes. Never share it with anyone.")
     if not sent:
+        conn.execute("UPDATE otp_codes SET used_at=? WHERE user_id=? AND purpose=? AND used_at IS NULL",
+                     (now(), user["id"], purpose))
         return False, "We could not send the code. Please try again shortly.", None
     where = mask_email(destination) if channel == "email" else mask_phone(destination)
     return True, f"A 6-digit code was sent to {where}.", (code if dev_show_otp() else None)
