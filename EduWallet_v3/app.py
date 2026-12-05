@@ -36,7 +36,7 @@ app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
                   PERMANENT_SESSION_LIFETIME=timedelta(hours=8), MAX_CONTENT_LENGTH=5 * 1024 * 1024)
 app.teardown_appcontext(close_db)
 
-PUBLIC_ENDPOINTS = {"landing", "mission", "contact", "login", "login_otp", "static"}
+PUBLIC_ENDPOINTS = {"landing", "mission", "contact", "login", "login_otp", "forgot_password", "static"}
 ONBOARDING_ENDPOINTS = {"change_password", "verify_contact", "logout", "static", "api_unseen", "api_seen"}
 REQUIRE_CONTACT_VERIFY = os.environ.get("EDUWALLET_REQUIRE_CONTACT_VERIFY", "1") == "1"
 MAX_FAILED, LOCK_MINUTES = 5, 10
@@ -293,6 +293,72 @@ def login_otp():
 def logout():
     session.clear()
     return redirect(url_for("landing"))
+
+@app.route("/forgot-password", methods=["GET", "POST"])
+def forgot_password():
+    """Reset only after OTP reaches the account's previously verified contact."""
+    conn = db()
+    if request.method == "POST":
+        action = request.form.get("action", "identify")
+        if action == "identify":
+            username = sv.norm_username(request.form.get("username"))
+            school_id = request.form.get("school_id", type=int)
+            if school_id:
+                user = conn.execute("SELECT * FROM users WHERE username=? AND school_id=? AND active=1",
+                                    (username, school_id)).fetchone()
+            else:
+                user = conn.execute("SELECT * FROM users WHERE username=? AND school_id IS NULL AND role='superadmin' AND active=1",
+                                    (username,)).fetchone()
+            if user:
+                channel, destination, verified = channel_for(user)
+                if verified and destination:
+                    sent, msg, dev = sv.send_otp(conn, user, "password_reset", channel, destination)
+                    if sent:
+                        session.clear()
+                        session["pw_reset_uid"] = user["id"]
+                        session["pw_reset_at"] = now()
+                        flash(msg, "info")
+                        if dev:
+                            flash(dev, "devcode")
+                    else:
+                        flash(msg, "error")
+                else:
+                    flash("If the account has a verified contact, a reset code will be sent.", "info")
+            else:
+                flash("If the account has a verified contact, a reset code will be sent.", "info")
+        elif action == "reset":
+            uid = session.get("pw_reset_uid")
+            issued = session.get("pw_reset_at", "")
+            cutoff = (datetime.strptime(now(), "%Y-%m-%d %H:%M:%S") - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+            user = conn.execute("SELECT * FROM users WHERE id=? AND active=1", (uid,)).fetchone() if uid else None
+            if not user or not issued or issued < cutoff:
+                session.pop("pw_reset_uid", None)
+                session.pop("pw_reset_at", None)
+                flash("Your reset session expired. Request a new code.", "error")
+            else:
+                good, msg, _ = sv.verify_otp(conn, uid, "password_reset", request.form.get("code"))
+                if not good:
+                    flash(msg, "error")
+                else:
+                    new = request.form.get("new_password", "")
+                    confirm = request.form.get("confirm_password", "")
+                    err = sv.validate_new_password(new, user["full_name"], None)
+                    if err:
+                        flash(err, "error")
+                    elif new != confirm:
+                        flash("The new passwords do not match.", "error")
+                    else:
+                        conn.execute("UPDATE users SET password_hash=?, must_change_password=0, failed_attempts=0, locked_until=NULL WHERE id=?",
+                                     (generate_password_hash(new), uid))
+                        audit(conn, uid, "password_reset_completed")
+                        session.clear()
+                        flash("Password reset successfully. You can now sign in.", "success")
+                        return redirect(url_for("login"))
+    schools = conn.execute("SELECT id, name, code FROM schools WHERE active=1 ORDER BY name").fetchall()
+    return render_template("forgot_password.html", schools=schools,
+                           reset_stage=bool(session.get("pw_reset_uid")))
+
+
 
 
 # ------------------------------------------------------------------ account security
@@ -677,6 +743,9 @@ def reset_password(uid):
     u = db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
     if not u:
         abort(404)
+    admin = current_user()
+    if u["role"] == "superadmin" or u["school_id"] != admin["school_id"] or u["id"] == admin["id"]:
+        abort(403)
     db().execute("UPDATE users SET password_hash=?, must_change_password=1, failed_attempts=0, locked_until=NULL WHERE id=?",
                  (generate_password_hash(sv.default_password(u["full_name"])), uid))
     audit(db(), current_user()["id"], "reset_password", u["username"])
