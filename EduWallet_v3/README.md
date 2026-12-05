@@ -55,13 +55,14 @@ On the login page, **search and select the school** before entering username/pas
 ## Production notes
 
 * Payments are **simulated** until you wire `services.py` → `LiveGateway` (MTN MoMo / Airtel Money).
-* SMS/email OTP: configure SMTP and an SMS provider; until then codes are logged / shown in dev.
-* Set `EDUWALLET_SECRET`, `EDUWALLET_HTTPS=1`, and serve behind a production WSGI server.
+* OTP delivery: configure SMTP for email and Africa's Talking for SMS. Console delivery is development-only; in production, missing providers fail closed and OTPs are never displayed in the UI.
+* Set `EDUWALLET_ENV=production`, a long random `EDUWALLET_SECRET`, `EDUWALLET_HTTPS=1`, and serve behind a production WSGI server.
+* Password recovery is available from the login page and requires an OTP sent to the account's previously verified email address or phone number. School admins cannot reset superadmin accounts or accounts belonging to another school.
 
 
 ## Africa's Talking SMS sandbox (local Windows testing)
 
-This build supports Africa's Talking **sandbox SMS only**. Sandbox sends do not reach real handsets; use the Africa's Talking simulator and its inbox/session logs. The sandbox username is always `sandbox`. Generate a fresh API key from the Sandbox application's Settings → API Key. Do not reuse a key that has been exposed in chat, and never commit `.env` to GitHub.
+This build supports Africa's Talking **sandbox and production SMS**. Sandbox sends do not reach real handsets; use the Africa's Talking simulator and its inbox/session logs. The sandbox username is always `sandbox`. For live sending, set `EDUWALLET_AT_ENV=production` and use the approved live application username and API key. Generate a fresh API key from the Sandbox application's Settings → API Key. Do not reuse a key that has been exposed in chat, and never commit `.env` to GitHub.
 
 1. Copy `.env.example` to `.env` in this folder.
 2. Put your newly generated **sandbox** API key in `EDUWALLET_AT_API_KEY`. Keep the other sandbox settings as shown.
@@ -87,7 +88,7 @@ This build supports Africa's Talking **sandbox SMS only**. Sandbox sends do not 
    py app.py
    ```
 
-   Open `http://127.0.0.1:5000`. Parent SMS OTPs and withdrawal-request alerts use the configured sandbox provider. `EDUWALLET_DEV_SHOW_OTP=1` also displays OTP codes in the local development UI/log for troubleshooting; set it to `0` when you no longer need that development convenience.
+   Open `http://127.0.0.1:5000`. Parent SMS OTPs and withdrawal-request alerts use the configured sandbox provider. `EDUWALLET_DEV_SHOW_OTP=1` displays OTP codes only in development for troubleshooting. It is forcibly disabled when `EDUWALLET_ENV=production`.
 
 If Windows PowerShell blocks activation, run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in that terminal, then activate again.
 
